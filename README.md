@@ -12,3 +12,7 @@ Native Android local-network media streaming client for **Mphatic Gateway**.
 flutter pub get
 flutter build apk --release
 ```
+
+---
+
+*Built by **Mphathisi Ndlovu** (`Teqmaster` / `Mphatic`) under **M.P.A.S** · [mphathisi.com](https://mphathisi.com) · [iDevMight29K](https://idevmight29k.vercel.app) · [@theteqmaster-cyber](https://github.com/theteqmaster-cyber)*
