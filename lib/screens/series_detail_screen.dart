@@ -23,7 +23,8 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
     _selectedSeason = seasons.isNotEmpty ? seasons.first : 1;
   }
 
-  void _playEpisode(Episode ep) {
+  void _playEpisode(Episode ep, List<Episode> seasonEpisodes) {
+    final idx = seasonEpisodes.indexWhere((e) => e.id == ep.id);
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => PlayerScreen(
@@ -32,6 +33,8 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
           seriesName: widget.series.seriesName,
           season: ep.season,
           episode: ep.episode,
+          playlist: seasonEpisodes,
+          playlistIndex: idx >= 0 ? idx : 0,
         ),
       ),
     );
@@ -59,18 +62,24 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
               background: Stack(
                 fit: StackFit.expand,
                 children: [
-                  Image.network(
-                    firstEpisode != null
-                        ? RadarService().getPosterUrl(firstEpisode.id, type: 'backdrop')
-                        : '',
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) => Container(
+                  if (firstEpisode != null)
+                    Image.network(
+                      RadarService().getPosterUrl(firstEpisode.id, type: 'backdrop'),
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => Container(
+                        color: const Color(0xFF1E2030),
+                        child: const Center(
+                          child: Icon(Icons.movie, size: 64, color: Colors.white24),
+                        ),
+                      ),
+                    )
+                  else
+                    Container(
                       color: const Color(0xFF1E2030),
                       child: const Center(
                         child: Icon(Icons.movie, size: 64, color: Colors.white24),
                       ),
                     ),
-                  ),
                   Container(
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
@@ -188,7 +197,7 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
                           'Stream ${firstEpisode.episodeTitle}',
                           style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
                         ),
-                        onPressed: () => _playEpisode(firstEpisode),
+                        onPressed: () => _playEpisode(firstEpisode, seasonEpisodes.isNotEmpty ? seasonEpisodes : widget.series.episodes),
                       ),
                     ),
                   const SizedBox(height: 24),
@@ -290,9 +299,11 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
                     subtitle: Padding(
                       padding: const EdgeInsets.only(top: 4),
                       child: Text(
-                        ep.formattedSize.isNotEmpty
-                            ? 'S${ep.season.toString().padLeft(2, '0')}E${ep.episode.toString().padLeft(2, '0')} • ${ep.formattedSize}'
-                            : 'S${ep.season.toString().padLeft(2, '0')}E${ep.episode.toString().padLeft(2, '0')}',
+                        [
+                          'S${ep.season.toString().padLeft(2, '0')}E${ep.episode.toString().padLeft(2, '0')}',
+                          if (ep.formattedDuration.isNotEmpty) ep.formattedDuration,
+                          if (ep.formattedSize.isNotEmpty) ep.formattedSize,
+                        ].join(' • '),
                         style: const TextStyle(color: Colors.white54, fontSize: 11),
                       ),
                     ),
@@ -307,7 +318,7 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
                         );
                       },
                     ),
-                    onTap: () => _playEpisode(ep),
+                    onTap: () => _playEpisode(ep, seasonEpisodes),
                   ),
                 );
               },

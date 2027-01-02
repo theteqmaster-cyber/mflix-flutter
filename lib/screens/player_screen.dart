@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
+import '../models/media_item.dart';
 import '../services/radar_service.dart';
 import '../services/system_service.dart';
 
@@ -12,6 +13,8 @@ class PlayerScreen extends StatefulWidget {
   final int season;
   final int episode;
   final double? initialPosition;
+  final List<Episode>? playlist;
+  final int playlistIndex;
 
   const PlayerScreen({
     super.key,
@@ -21,6 +24,8 @@ class PlayerScreen extends StatefulWidget {
     this.season = 1,
     this.episode = 1,
     this.initialPosition,
+    this.playlist,
+    this.playlistIndex = 0,
   });
 
   @override
@@ -33,16 +38,29 @@ class _PlayerScreenState extends State<PlayerScreen> {
   bool _hasError = false;
   String _errorMessage = '';
   bool _isLocalFile = false;
+  bool _usingCompatStream = false;
+  String _loadingLabel = '';
   String _effectiveUrl = '';
 
-  // Controls overlay visibility
+  // Active episode state (supports in-player Next / Prev episode switching!)
+  late int _activeMovieId;
+  late String _activeTitle;
+  late int _activeSeason;
+  late int _activeEpisode;
+  late int _activePlaylistIndex;
+
+  // Controls overlay visibility & throttled tick state
   bool _showControls = true;
   Timer? _hideControlsTimer;
   Timer? _progressSyncTimer;
+  DateTime _lastUiTick = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _lastIsPlaying = false;
+  bool _lastIsBuffering = false;
 
   // Gesture State
   double _brightness = 0.5;
   bool _isShowingBrightnessHud = false;
+  bool _verticalDragOnLeft = false;
   Timer? _brightnessHudTimer;
 
   bool _isScrubbing = false;
@@ -60,6 +78,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
   @override
   void initState() {
     super.initState();
+    _activeMovieId = widget.movieId;
+    _activeTitle = widget.title;
+    _activeSeason = widget.season;
+    _activeEpisode = widget.episode;
+    _activePlaylistIndex = widget.playlistIndex;
+    _loadingLabel = 'Buffering $_activeTitle...';
+
     // Enter immersive landscape fullscreen
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     SystemChrome.setPreferredOrientations([
@@ -68,30 +93,66 @@ class _PlayerScreenState extends State<PlayerScreen> {
     ]);
     SystemService.setKeepScreenOn(true);
 
-    _initPlayer();
+    _initPlayer(initialPos: widget.initialPosition);
   }
 
-  Future<void> _initPlayer() async {
+  bool get _hasPrevEpisode =>
+      widget.playlist != null && _activePlaylistIndex > 0;
+  bool get _hasNextEpisode =>
+      widget.playlist != null && _activePlaylistIndex < widget.playlist!.length - 1;
+
+  Future<void> _switchEpisode(int newIndex) async {
+    final list = widget.playlist;
+    if (list == null || newIndex < 0 || newIndex >= list.length) return;
+    _syncWatchProgress();
+    final ep = list[newIndex];
+    final oldCtrl = _controller;
+    _progressSyncTimer?.cancel();
+    oldCtrl?.removeListener(_onPlayerStateChanged);
+    _controller = null;
+    await oldCtrl?.dispose();
+    if (!mounted) return;
+    setState(() {
+      _activePlaylistIndex = newIndex;
+      _activeMovieId = ep.id;
+      _activeTitle = ep.title;
+      _activeSeason = ep.season;
+      _activeEpisode = ep.episode;
+      _isInitialized = false;
+      _hasError = false;
+      _usingCompatStream = false;
+      _loadingLabel = 'Buffering $_activeTitle...';
+    });
+    await _initPlayer(initialPos: null);
+  }
+
+  Future<void> _initPlayer({double? initialPos, bool forceCompat = false}) async {
     try {
       _isLocalFile = false;
-      _effectiveUrl = RadarService().getStreamUrl(widget.movieId);
-      _controller = VideoPlayerController.networkUrl(
+      _usingCompatStream = forceCompat;
+      _effectiveUrl = RadarService().getStreamUrl(_activeMovieId, compat: forceCompat);
+      final ctrl = VideoPlayerController.networkUrl(
         Uri.parse(_effectiveUrl),
         httpHeaders: {
           'X-MFlix-Token': RadarService().deviceToken ?? '',
           'X-Device-Id': RadarService().deviceId ?? '',
         },
       );
+      _controller = ctrl;
 
-      await _controller!.initialize();
-
-      // Seek to initial position if provided
-      if (widget.initialPosition != null && widget.initialPosition! > 5) {
-        await _controller!.seekTo(Duration(seconds: widget.initialPosition!.toInt()));
+      await ctrl.initialize();
+      if (!mounted) {
+        await ctrl.dispose();
+        return;
       }
 
-      _controller!.addListener(_onPlayerStateChanged);
-      await _controller!.play();
+      // Seek to initial position if provided (skip on forced compat transcode pipe without range seek)
+      if (!forceCompat && initialPos != null && initialPos > 5) {
+        await ctrl.seekTo(Duration(seconds: initialPos.toInt()));
+      }
+
+      ctrl.addListener(_onPlayerStateChanged);
+      await ctrl.play();
 
       // Fetch initial brightness
       _brightness = await SystemService.getScreenBrightness();
@@ -99,15 +160,27 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (mounted) {
         setState(() {
           _isInitialized = true;
+          _hasError = false;
         });
         _scheduleControlsHide();
       }
 
       // Sync progress every 5 seconds
+      _progressSyncTimer?.cancel();
       _progressSyncTimer = Timer.periodic(const Duration(seconds: 5), (_) {
         _syncWatchProgress();
       });
     } catch (e) {
+      await _controller?.dispose();
+      _controller = null;
+      // Auto-retry once via Intel VAAPI compatibility stream (?compat=1) for 10-bit HEVC / MKV
+      if (!forceCompat && mounted) {
+        setState(() {
+          _loadingLabel = 'Switching to Intel VAAPI Compatibility Stream...';
+        });
+        await _initPlayer(initialPos: null, forceCompat: true);
+        return;
+      }
       if (mounted) {
         setState(() {
           _hasError = true;
@@ -118,7 +191,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   void _onPlayerStateChanged() {
-    if (mounted) setState(() {});
+    if (!mounted || _controller == null) return;
+    final val = _controller!.value;
+    final stateChanged = val.isPlaying != _lastIsPlaying || val.isBuffering != _lastIsBuffering;
+    _lastIsPlaying = val.isPlaying;
+    _lastIsBuffering = val.isBuffering;
+
+    // Throttle widget rebuilds: 0 rebuilds when controls are hidden & play/buffer state didn't change
+    if (!stateChanged) {
+      if (!_showControls) return;
+      final now = DateTime.now();
+      if (now.difference(_lastUiTick).inMilliseconds < 450) return;
+      _lastUiTick = now;
+    }
+    setState(() {});
   }
 
   void _syncWatchProgress() {
@@ -127,7 +213,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final dur = _controller!.value.duration.inSeconds.toDouble();
     if (pos > 0 && dur > 0) {
       RadarService().syncProgress(
-        movieId: widget.movieId,
+        movieId: _activeMovieId,
         position: pos,
         duration: dur,
       );
@@ -192,8 +278,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
     });
   }
 
+  void _handleVerticalDragStart(DragStartDetails details, BoxConstraints constraints) {
+    _verticalDragOnLeft = details.localPosition.dx < (constraints.maxWidth * 0.5);
+  }
+
   void _handleVerticalDragUpdate(DragUpdateDetails details, BoxConstraints constraints) {
-    // Left side vertical drag: Screen Brightness
+    // Only left-half vertical drags adjust screen brightness
+    if (!_verticalDragOnLeft) return;
     final delta = -details.primaryDelta! / constraints.maxHeight;
     _brightness = (_brightness + delta).clamp(0.05, 1.0);
     SystemService.setScreenBrightness(_brightness);
@@ -353,6 +444,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 behavior: HitTestBehavior.opaque,
                 onTap: _toggleControls,
                 onDoubleTapDown: (details) => _handleDoubleTap(details, constraints),
+                onVerticalDragStart: (details) => _handleVerticalDragStart(details, constraints),
                 onVerticalDragUpdate: (details) => _handleVerticalDragUpdate(details, constraints),
                 onHorizontalDragStart: _handleHorizontalDragStart,
                 onHorizontalDragUpdate: (details) => _handleHorizontalDragUpdate(details, constraints),
@@ -516,7 +608,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
               children: [
                 if (widget.seriesName != null && widget.seriesName!.isNotEmpty)
                   Text(
-                    '${widget.seriesName} • S${widget.season} E${widget.episode}',
+                    '${widget.seriesName} • S$_activeSeason E$_activeEpisode',
                     style: TextStyle(
                       color: Colors.white.withValues(alpha: 0.7),
                       fontSize: 12,
@@ -527,7 +619,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     overflow: TextOverflow.ellipsis,
                   ),
                 Text(
-                  widget.title,
+                  _activeTitle,
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 16,
@@ -560,7 +652,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 ),
                 const SizedBox(width: 4),
                 Text(
-                  _isLocalFile ? 'SMART CACHE' : 'LAN DIRECT',
+                  _isLocalFile
+                      ? 'SMART CACHE'
+                      : (_usingCompatStream ? 'VAAPI COMPAT' : 'LAN DIRECT'),
                   style: TextStyle(
                     color: _isLocalFile ? Colors.greenAccent : Colors.redAccent,
                     fontSize: 10,
@@ -587,7 +681,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
             onPressed: () {
               SystemService.openInExternalPlayer(
                 url: _effectiveUrl,
-                title: widget.title,
+                title: _activeTitle,
                 isLocal: _isLocalFile,
               );
             },
@@ -736,6 +830,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
                     ),
                   ),
+                  if (_hasPrevEpisode)
+                    TextButton.icon(
+                      onPressed: () => _switchEpisode(_activePlaylistIndex - 1),
+                      icon: const Icon(Icons.skip_previous_rounded, size: 18, color: Colors.white),
+                      label: const Text('Prev Ep', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                    ),
+                  if (_hasNextEpisode)
+                    TextButton.icon(
+                      onPressed: () => _switchEpisode(_activePlaylistIndex + 1),
+                      icon: const Icon(Icons.skip_next_rounded, size: 18, color: Color(0xFFE50914)),
+                      label: const Text('Next Ep', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                    ),
                 ],
               ),
               Text(
@@ -763,7 +869,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
           ),
           const SizedBox(height: 16),
           Text(
-            'Buffering ${widget.title}...',
+            _loadingLabel.isNotEmpty ? _loadingLabel : 'Buffering $_activeTitle...',
             style: const TextStyle(color: Colors.white70, fontSize: 14),
           ),
         ],
@@ -806,8 +912,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     setState(() {
                       _hasError = false;
                       _isInitialized = false;
+                      _loadingLabel = 'Retrying $_activeTitle...';
                     });
-                    _initPlayer();
+                    _initPlayer(initialPos: null, forceCompat: false);
                   },
                 ),
                 const SizedBox(width: 16),
@@ -821,7 +928,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   onPressed: () {
                     SystemService.openInExternalPlayer(
                       url: _effectiveUrl,
-                      title: widget.title,
+                      title: _activeTitle,
                       isLocal: _isLocalFile,
                     );
                   },

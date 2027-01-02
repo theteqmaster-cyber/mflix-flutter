@@ -215,7 +215,7 @@ class _PairScreenState extends State<PairScreen> {
                       obscureText: _obscurePassword,
                       style: const TextStyle(color: Colors.white, fontSize: 16),
                       decoration: InputDecoration(
-                        hintText: 'Enter Gateway Password (wish2026)',
+                        hintText: 'Enter Gateway Master Password',
                         hintStyle: TextStyle(color: Colors.white.withValues(alpha: 0.3), fontSize: 13),
                         filled: true,
                         fillColor: const Color(0xFF0A0B10),

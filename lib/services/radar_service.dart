@@ -23,6 +23,7 @@ class RadarService {
   String? _wifiSsid;
   bool _isOnline = false;
   bool _isCloudFallback = false;
+  bool _lastAuthRejected = false;
   int _itemsCount = 0;
   int _seriesCount = 0;
   List<String> _recentHosts = [];
@@ -35,9 +36,19 @@ class RadarService {
   String? get wifiSsid => _wifiSsid;
   bool get isOnline => _isOnline;
   bool get isCloudFallback => _isCloudFallback;
+  bool get lastAuthRejected => _lastAuthRejected;
   int get itemsCount => _itemsCount;
   int get seriesCount => _seriesCount;
   List<String> get recentHosts => List.unmodifiable(_recentHosts);
+
+  Future<void> clearToken() async {
+    _deviceToken = null;
+    _lastAuthRejected = false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('mflix_device_token');
+    } catch (_) {}
+  }
 
   String _originFor(String hostOrOrigin) {
     final h = hostOrOrigin.trim().replaceAll(RegExp(r'/+$'), '');
@@ -86,14 +97,19 @@ class RadarService {
       defaultHostname,
     };
     final probeResults = await Future.wait(
-      initialCandidates.map((c) async => (await _pingGateway(c)) ? c : null),
+      initialCandidates.map((c) async {
+        final data = await _pingBeaconData(c);
+        return data != null ? MapEntry(c, data) : null;
+      }),
     );
     for (final hit in probeResults) {
       if (hit != null) {
-        if (_gatewayIp == null || _gatewayIp!.isEmpty) _gatewayIp = hit;
+        _applyBeaconData(hit.key, hit.value);
         final prefs = await SharedPreferences.getInstance();
-        await prefs.setString('mflix_gateway_ip', _gatewayIp!);
-        await _rememberHost(_gatewayIp!);
+        if (_gatewayIp != null && _gatewayIp!.isNotEmpty) {
+          await prefs.setString('mflix_gateway_ip', _gatewayIp!);
+          await _rememberHost(_gatewayIp!);
+        }
         _isCloudFallback = false;
         _isOnline = true;
         _statusController.add(true);
@@ -184,11 +200,10 @@ class RadarService {
     return null;
   }
 
-  Future<bool> _pingGateway(String host) async {
-    final data = await _pingBeaconData(host);
-    if (data == null) return false;
+  void _applyBeaconData(String host, Map<String, dynamic> data) {
     _gatewayId = data['gateway_id']?.toString();
-    _wifiSsid = data['wifi_ssid']?.toString();
+    final ssid = (data['wifi_ssid'] ?? '').toString().trim();
+    if (ssid.isNotEmpty) _wifiSsid = ssid;
     _itemsCount = (data['items_count'] as num?)?.toInt() ?? 0;
     _seriesCount = (data['series_count'] as num?)?.toInt() ?? 0;
     final lanIp = data['lan_ip']?.toString() ?? '';
@@ -197,6 +212,12 @@ class RadarService {
     } else if (!host.contains('notak.mphathisi.com')) {
       _gatewayIp = host;
     }
+  }
+
+  Future<bool> _pingGateway(String host) async {
+    final data = await _pingBeaconData(host);
+    if (data == null) return false;
+    _applyBeaconData(host, data);
     return true;
   }
 
@@ -280,11 +301,15 @@ class RadarService {
       final hits = await Future.wait(
         priorityHosts.map((last) async {
           final ip = '$subnet$last';
-          return (await _pingGateway(ip)) ? ip : null;
+          final data = await _pingBeaconData(ip);
+          return data != null ? MapEntry(ip, data) : null;
         }),
       );
       for (final h in hits) {
-        if (h != null) return h;
+        if (h != null) {
+          _applyBeaconData(h.key, h.value);
+          return _gatewayIp ?? h.key;
+        }
       }
     }
     return null;
@@ -486,6 +511,7 @@ class RadarService {
   }
 
   Future<Map<String, dynamic>?> fetchCatalog() async {
+    _lastAuthRejected = false;
     if (_gatewayIp == null || _deviceToken == null) return null;
     try {
       final origin = _originFor(_gatewayIp!);
@@ -498,6 +524,10 @@ class RadarService {
         },
       ).timeout(const Duration(seconds: 8));
 
+      if (resp.statusCode == 401) {
+        _lastAuthRejected = true;
+        return null;
+      }
       if (resp.statusCode == 200) {
         final data = jsonDecode(resp.body);
         if (data['ok'] == true) {
@@ -537,11 +567,12 @@ class RadarService {
     } catch (_) {}
   }
 
-  String getStreamUrl(int movieId) {
+  String getStreamUrl(int movieId, {bool compat = false}) {
     final origin = _originFor(_gatewayIp ?? '192.168.0.10');
     final token = _deviceToken ?? '';
     final devId = _deviceId ?? '';
-    return '$origin/mflix/mobile_api.php?action=stream&id=$movieId&token=$token&device_id=$devId';
+    final compatParam = compat ? '&compat=1' : '';
+    return '$origin/mflix/mobile_api.php?action=stream&id=$movieId$compatParam&token=$token&device_id=$devId';
   }
 
   String getDownloadUrl(int movieId) {

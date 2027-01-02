@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../models/media_item.dart';
 import '../services/radar_service.dart';
+import '../services/splash_cache_service.dart';
 import 'pair_screen.dart';
 import 'player_screen.dart';
 import 'qr_scan_screen.dart';
@@ -31,18 +33,20 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isSearching = false;
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
+  StreamSubscription<bool>? _statusSub;
 
   @override
   void initState() {
     super.initState();
     _loadData();
-    _radar.onStatusChange.listen((_) {
+    _statusSub = _radar.onStatusChange.listen((_) {
       if (mounted) setState(() {});
     });
   }
 
   @override
   void dispose() {
+    _statusSub?.cancel();
     _heroPageController.dispose();
     _searchController.dispose();
     super.dispose();
@@ -89,6 +93,27 @@ class _HomeScreenState extends State<HomeScreen> {
           _heroPageIndex = 0;
           _isLoading = false;
         });
+      }
+
+      // Silently cache real library posters for next launch's randomized Living Poster Mosaic intro
+      final posterIds = <int>[
+        for (final s in series)
+          if (s.episodes.isNotEmpty) s.episodes.first.id,
+        for (final m in movs) m.id,
+      ];
+      unawaited(SplashCacheService().syncLibraryPosters(posterIds));
+    } else if (_radar.lastAuthRejected) {
+      await _radar.clearToken();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Device pairing expired — scan PC QR or enter password to reconnect.'),
+            backgroundColor: Color(0xFFE50914),
+          ),
+        );
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(builder: (_) => const PairScreen()),
+        );
       }
     } else {
       if (mounted) {
@@ -743,93 +768,187 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Widget _buildPosterPlaceholder(IconData icon) {
+    return Container(
+      color: const Color(0xFF141827),
+      child: Center(child: Icon(icon, size: 30, color: Colors.white24)),
+    );
+  }
+
   Widget _buildSeriesGrid() {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
+      padding: const EdgeInsets.symmetric(horizontal: 12),
       child: GridView.builder(
         shrinkWrap: true,
         physics: const NeverScrollableScrollPhysics(),
         gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 2,
-          childAspectRatio: 0.68,
-          crossAxisSpacing: 14,
-          mainAxisSpacing: 16,
+          crossAxisCount: 3,
+          childAspectRatio: 0.65,
+          crossAxisSpacing: 9,
+          mainAxisSpacing: 11,
         ),
         itemCount: _seriesList.length,
         itemBuilder: (context, index) {
           final s = _seriesList[index];
           final firstEp = s.episodes.isNotEmpty ? s.episodes.first : null;
+          final typeTag = s.type.toUpperCase();
 
-          return InkWell(
-            borderRadius: BorderRadius.circular(14),
-            onTap: () {
-              Navigator.of(context).push(
-                MaterialPageRoute(builder: (_) => SeriesDetailScreen(series: s)),
-              ).then((_) => _loadData());
-            },
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(14),
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        Image.network(
-                          firstEp != null
-                              ? _radar.getPosterUrl(firstEp.id, type: 'poster')
-                              : '',
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) => Container(
-                            color: const Color(0xFF1E2030),
-                            child: const Center(
-                              child: Icon(Icons.video_library, size: 36, color: Colors.white24),
-                            ),
-                          ),
-                        ),
-                        Positioned(
-                          top: 8,
-                          right: 8,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.75),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              '${s.episodeCount} eps',
-                              style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                        ),
-                      ],
+          return Material(
+            color: Colors.transparent,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(11),
+              onTap: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => SeriesDetailScreen(series: s)),
+                ).then((_) => _loadData());
+              },
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.35),
+                      blurRadius: 10,
+                      offset: const Offset(0, 4),
                     ),
-                  ),
+                  ],
                 ),
-                const SizedBox(height: 8),
-                Text(
-                  s.seriesName,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 13,
-                    fontWeight: FontWeight.bold,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                if (s.rating != null && s.rating! > 0)
-                  Row(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: Stack(
+                    fit: StackFit.expand,
                     children: [
-                      const Icon(Icons.star, size: 12, color: Colors.amber),
-                      const SizedBox(width: 4),
-                      Text(
-                        s.rating!.toStringAsFixed(1),
-                        style: const TextStyle(color: Colors.amber, fontSize: 11, fontWeight: FontWeight.bold),
+                      if (firstEp != null)
+                        Image.network(
+                          _radar.getPosterUrl(firstEp.id, type: 'poster'),
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => _buildPosterPlaceholder(Icons.video_library),
+                        )
+                      else
+                        _buildPosterPlaceholder(Icons.video_library),
+
+                      // Unified Top-Left Glass Pill (zero overlap!)
+                      Positioned(
+                        top: 5,
+                        left: 5,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: const Color(0xCC090C16),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: Colors.white.withValues(alpha: 0.14), width: 0.7),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                typeTag,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 8.5,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 0.3,
+                                ),
+                              ),
+                              Text(
+                                ' • ${s.episodeCount}',
+                                style: const TextStyle(
+                                  color: Color(0xFFFB7185),
+                                  fontSize: 8.5,
+                                  fontWeight: FontWeight.w900,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+
+                      // Compact Rating Top-Right
+                      if (s.rating != null && s.rating! > 0)
+                        Positioned(
+                          top: 5,
+                          right: 5,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1.8),
+                            decoration: BoxDecoration(
+                              color: const Color(0xCC090C16),
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(color: Colors.amber.withValues(alpha: 0.45), width: 0.7),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.star, size: 8.5, color: Colors.amber),
+                                const SizedBox(width: 2),
+                                Text(
+                                  s.rating!.toStringAsFixed(0),
+                                  style: const TextStyle(
+                                    color: Colors.amber,
+                                    fontSize: 8.5,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+
+                      // Borderless Bottom Cinema Scrim Title Inside Poster
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: Container(
+                          padding: const EdgeInsets.fromLTRB(7, 26, 7, 7),
+                          decoration: const BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.bottomCenter,
+                              end: Alignment.topCenter,
+                              colors: [
+                                Color(0xF205070D),
+                                Color(0xBA05070D),
+                                Color(0x2405070D),
+                                Colors.transparent,
+                              ],
+                              stops: [0.0, 0.48, 0.80, 1.0],
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                s.seriesName,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                  height: 1.15,
+                                  shadows: [Shadow(color: Colors.black, blurRadius: 4)],
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              const SizedBox(height: 1.5),
+                              Text(
+                                '${s.episodeCount} ${s.episodeCount == 1 ? 'Ep' : 'Eps'}${s.year != null ? ' • ${s.year}' : ''}',
+                                style: TextStyle(
+                                  color: Colors.white.withValues(alpha: 0.72),
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     ],
                   ),
-              ],
+                ),
+              ),
             ),
           );
         },
@@ -839,76 +958,160 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildMoviesGrid() {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
+      padding: const EdgeInsets.symmetric(horizontal: 12),
       child: GridView.builder(
         shrinkWrap: true,
         physics: const NeverScrollableScrollPhysics(),
         gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 2,
-          childAspectRatio: 0.68,
-          crossAxisSpacing: 14,
-          mainAxisSpacing: 16,
+          crossAxisCount: 3,
+          childAspectRatio: 0.65,
+          crossAxisSpacing: 9,
+          mainAxisSpacing: 11,
         ),
         itemCount: _movies.length,
         itemBuilder: (context, index) {
           final m = _movies[index];
-          return InkWell(
-            borderRadius: BorderRadius.circular(14),
-            onTap: () {
-              Navigator.of(context).push(
-                MaterialPageRoute(
-                  builder: (_) => PlayerScreen(
-                    movieId: m.id,
-                    title: m.title,
+          return Material(
+            color: Colors.transparent,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(11),
+              onTap: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => PlayerScreen(
+                      movieId: m.id,
+                      title: m.title,
+                    ),
                   ),
+                ).then((_) => _loadData());
+              },
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.35),
+                      blurRadius: 10,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
                 ),
-              ).then((_) => _loadData());
-            },
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(14),
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        Image.network(
-                          _radar.getPosterUrl(m.id, type: 'poster'),
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) => Container(
-                            color: const Color(0xFF1E2030),
-                            child: const Center(child: Icon(Icons.movie, size: 36, color: Colors.white24)),
-                          ),
-                        ),
-                        if (m.year != null)
-                          Positioned(
-                            top: 8,
-                            right: 8,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.75),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                '${m.year}',
-                                style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Image.network(
+                        _radar.getPosterUrl(m.id, type: 'poster'),
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) => _buildPosterPlaceholder(Icons.movie),
+                      ),
+                      if (m.year != null)
+                        Positioned(
+                          top: 5,
+                          left: 5,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: const Color(0xCC090C16),
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(color: Colors.white.withValues(alpha: 0.14), width: 0.7),
+                            ),
+                            child: Text(
+                              '${m.year}',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 8.5,
+                                fontWeight: FontWeight.w800,
                               ),
                             ),
                           ),
-                      ],
-                    ),
+                        ),
+                      if (m.rating != null && m.rating! > 0)
+                        Positioned(
+                          top: 5,
+                          right: 5,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1.8),
+                            decoration: BoxDecoration(
+                              color: const Color(0xCC090C16),
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(color: Colors.amber.withValues(alpha: 0.45), width: 0.7),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.star, size: 8.5, color: Colors.amber),
+                                const SizedBox(width: 2),
+                                Text(
+                                  m.rating!.toStringAsFixed(0),
+                                  style: const TextStyle(
+                                    color: Colors.amber,
+                                    fontSize: 8.5,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: Container(
+                          padding: const EdgeInsets.fromLTRB(7, 26, 7, 7),
+                          decoration: const BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.bottomCenter,
+                              end: Alignment.topCenter,
+                              colors: [
+                                Color(0xF205070D),
+                                Color(0xBA05070D),
+                                Color(0x2405070D),
+                                Colors.transparent,
+                              ],
+                              stops: [0.0, 0.48, 0.80, 1.0],
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                m.title,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                  height: 1.15,
+                                  shadows: [Shadow(color: Colors.black, blurRadius: 4)],
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              if (m.formattedDuration.isNotEmpty) ...[
+                                const SizedBox(height: 1.5),
+                                Text(
+                                  m.formattedDuration,
+                                  style: TextStyle(
+                                    color: Colors.white.withValues(alpha: 0.72),
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 8),
-                Text(
-                  m.title,
-                  style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ],
+              ),
             ),
           );
         },
@@ -965,13 +1168,15 @@ class _HomeScreenState extends State<HomeScreen> {
           ...filteredSeries.map((s) => ListTile(
                 leading: ClipRRect(
                   borderRadius: BorderRadius.circular(6),
-                  child: Image.network(
-                    s.episodes.isNotEmpty ? _radar.getPosterUrl(s.episodes.first.id, type: 'poster') : '',
-                    width: 44,
-                    height: 60,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) => const Icon(Icons.movie, color: Colors.white24),
-                  ),
+                  child: s.episodes.isNotEmpty
+                      ? Image.network(
+                          _radar.getPosterUrl(s.episodes.first.id, type: 'poster'),
+                          width: 44,
+                          height: 60,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => const Icon(Icons.movie, color: Colors.white24),
+                        )
+                      : const Icon(Icons.movie, color: Colors.white24),
                 ),
                 title: Text(s.seriesName, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
                 subtitle: Text('${s.episodeCount} episodes', style: const TextStyle(color: Colors.white54)),

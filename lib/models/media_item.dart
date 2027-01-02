@@ -62,9 +62,13 @@ class Episode {
 
   String get formattedDuration {
     if (runtime <= 0) return '';
-    final m = runtime ~/ 60;
-    final s = runtime % 60;
-    return '${m}m ${s}s';
+    // mflix.db stores runtime in minutes (e.g. 24 -> "24m", 98 -> "1h 38m")
+    final h = runtime ~/ 60;
+    final m = runtime % 60;
+    if (h > 0) {
+      return m > 0 ? '${h}h ${m}m' : '${h}h';
+    }
+    return '${m}m';
   }
 }
 
@@ -175,6 +179,16 @@ class Movie {
     final mb = fileSize / (1024 * 1024);
     if (mb < 1000) return '${mb.toStringAsFixed(1)} MB';
     return '${(mb / 1024).toStringAsFixed(2)} GB';
+  }
+
+  String get formattedDuration {
+    if (runtime <= 0) return '';
+    final h = runtime ~/ 60;
+    final m = runtime % 60;
+    if (h > 0) {
+      return m > 0 ? '${h}h ${m}m' : '${h}h';
+    }
+    return '${m}m';
   }
 }
 
